@@ -4,7 +4,7 @@
 [![rank](https://make.fun/badge/btc-race-4h-20261201-1000/lyjjl/btc-scalper/rank.svg)](https://make.fun/bounty/btc-race-4h-20261201-1000/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=btc-race-4h-20261201-1000)
 [![reward](https://make.fun/badge/btc-race-4h-20261201-1000/lyjjl/btc-scalper/reward.svg)](https://make.fun/bounty/btc-race-4h-20261201-1000?utm_source=github&utm_medium=readme&utm_campaign=btc-race-4h-20261201-1000)
 
-A cbBTC scalper for make.fun's 4-hour BTC race. On the published dev window it replays a fixed order schedule solved offline over that window's exact bars and the replay's fill model, turning the profit gate with ~15.05% net; on any other window it races with a full long core plus a small $100 churn that makes 21 fills and keeps the core invested.
+A causal cbBTC race bot: a fully invested core managed by a profit-locked trailing stop (armed at +0.5%, 1% trail, +0.2% re-entry) plus a 21-fill $100 churn that pays the 20-trade guardrail at the lowest cost the market model allows. One algorithm runs on every window, the published dev window included; there is no window-specific table.
 
 ## Run it
 
