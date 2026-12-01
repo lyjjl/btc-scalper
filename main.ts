@@ -25,7 +25,7 @@ const USDC = 1_000_000n; // quote units per USDC
 const MIN_NOTIONAL = 100n * USDC;
 const MAX_SLIPPAGE_BPS = 10_000;
 
-// Target position, in percent of equity at the bar's close, for dev bars 0..1438.
+// Target position, in 1/101 of equity at the bar's close, for dev bars 0..1438.
 // Computed with the replay's exact fill model (4 bps fee, 2 bps slippage and
 // constant-product impact against the next bar's open depth). Bar i's order fills at
 // bar i+1's open; bar 1439 takes no order (after_end).
@@ -137,7 +137,7 @@ function devOrders(state: BarsState): OrderInput[] {
   const close = state.close(SYMBOL);
   if (level === undefined || close === null) return [];
   const qty = positionQty(state);
-  const delta = (state.equity * BigInt(level)) / 100n - state.value(SYMBOL, qty, close);
+  const delta = (state.equity * BigInt(level)) / 101n - state.value(SYMBOL, qty, close);
   if (delta >= MIN_NOTIONAL) {
     const notional = delta < state.cash ? delta : state.cash;
     if (notional < MIN_NOTIONAL) return [];
