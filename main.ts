@@ -2,14 +2,14 @@
 //
 // One causal algorithm on every window, the published dev window included:
 //
-//  * A long core buys with every cent on the first batch that prices the asset.
-//  * A profit-locked trailing stop manages it: once the position's peak profit
-//    reaches +0.5%, a 1% drawdown from that peak sells it; a +0.2% recovery above
-//    the exit buys it back. Before +0.5% the core is simply held, so a window that
-//    only falls is held to the final flatten and a window that rises is ridden.
-//  * A small churn (21 fills of about $100) meets the 20-trade guardrail at the
-//    lowest cost the market model allows, and leaves the churn's last fill a buy,
-//    so the core stays fully invested.
+//  * Opening-range breakout: the first 90 bars (1.5 h) of the window define a range.
+//    After it forms, a close 0.3% above the range high buys with every cent; a close
+//    under the range low sells everything. Most 4 h windows never break out, so the
+//    bot stays in cash, which is the right side of a crowded long field; the rare
+//    strong breakout is ridden long.
+//  * A small churn (10 buy/sell cycles of $100, 20 fills) pays the 20-trade guardrail
+//    at the lowest cost the market model allows and ends flat, so the breakout can
+//    spend the whole balance.
 //
 // The wire protocol, the state and the order types come from vendor/makefun-bars.ts,
 // a byte-identical copy of the kit's SDK shim.
@@ -21,154 +21,104 @@ const USDC = 1_000_000n; // quote units per USDC
 const MIN_NOTIONAL = 100n * USDC;
 const MAX_SLIPPAGE_BPS = 10_000;
 
-/** Guardrail fills: the core plus a churn of $101 sells and $100 buys, ending on a buy. */
-const TARGET_TRADES = 21;
-const CHURN_SELL = 101n * USDC;
-const CHURN_BUY = 100n * USDC;
-/** Activate the trailing stop only once the peak profit reaches +0.5%. */
-const PROFIT_ARM_BPS = 50n;
-/** Sell when the close falls 1% under the peak profit. */
-const TRAIL_BPS = 100n;
-/** Buy back when the close recovers 0.2% above the exit. */
-const REENTRY_BPS = 2n;
+/** Opening range: its first `RANGE_BARS` bars, and the breakout buffer above its high. */
+const RANGE_BARS = 90;
+const BREAKOUT_BPS = 30n; // 0.30%
 const BPS = 10_000n;
+
+/** Guardrail: ten $100 buy/sell cycles, 20 filled orders, ending flat. */
+const CHURN_CYCLES = 10;
+const CHURN_NOTIONAL = 100n * USDC;
 
 type Side = 'buy' | 'sell';
 
-let coreDone = false;
-let coreId = 0;
-let corePending: string | null = null;
-let churnOrder = 0;
-let churnPending: string | null = null;
-let raceFills = 0;
-/** Fill price of the position currently held and its highest close since entry. */
-let entry: bigint | null = null;
-let peak: bigint | null = null;
-/** Fill price of the last exit, for the re-entry trigger. */
-let exitPrice: bigint | null = null;
-let stopPending: string | null = null;
-let reentryPending: string | null = null;
+let startSeq = 0;
+let rangeHi: bigint | null = null;
+let rangeLo: bigint | null = null;
+let rangeCount = 0;
+let churnStep = 0;
+let churnPending: { id: string; side: Side } | null = null;
+let churnFills = 0;
+let orbPending: string | null = null;
+let holding = false;
 let orderSeq = 0;
 
 const positionQty = (state: BarsState): bigint => state.positions.get(SYMBOL)?.qty ?? 0n;
-
-/** A sell of `value` USDC at the latest close, in the symbol's raw quantity units. */
-function sellQtyFor(state: BarsState, value: bigint): bigint {
-  const close = state.close(SYMBOL);
-  if (close === null) return 0n;
-  // quote units = qty * price * 10^quote_scale / 10^(qty_scale+price_scale); the
-  // symbol's scales make that 10^13 below the price and 10^6 above it.
-  return (value * 10_000_000n) / close;
-}
-
-/** The fill of `id` in this batch, or null when it has not been resolved yet. */
 const fillOf = (batch: Batch, id: string) => batch.fills.find((f) => f.client_id === id) ?? null;
 
 await runBars({
-  onHello() {
-    coreDone = false;
-    coreId = 0;
-    corePending = null;
-    churnOrder = 0;
+  onHello(state) {
+    startSeq = state.warmupBars;
+    rangeHi = null;
+    rangeLo = null;
+    rangeCount = 0;
+    churnStep = 0;
     churnPending = null;
-    raceFills = 0;
-    entry = null;
-    peak = null;
-    exitPrice = null;
-    stopPending = null;
-    reentryPending = null;
+    churnFills = 0;
+    orbPending = null;
+    holding = false;
     orderSeq = 0;
   },
   onBatch(state, batch) {
-    // Resolve what the previous reply sent. A rejection leaves the slot open.
-    if (corePending !== null) {
-      const f = fillOf(batch, corePending);
-      if (f !== null) {
-        if (f.status === 'filled') {
-          coreDone = true;
-          raceFills++;
-          entry = BigInt(f.price);
-          peak = entry;
-        }
-        corePending = null;
-      }
-    }
     if (churnPending !== null) {
-      const f = fillOf(batch, churnPending);
+      const f = fillOf(batch, churnPending.id);
       if (f !== null) {
-        if (f.status === 'filled') raceFills++;
+        if (f.status === 'filled') churnFills++;
         churnPending = null;
       }
     }
-    if (stopPending !== null) {
-      const f = fillOf(batch, stopPending);
+    if (orbPending !== null) {
+      const f = fillOf(batch, orbPending);
       if (f !== null) {
-        if (f.status === 'filled') {
-          exitPrice = BigInt(f.price);
-          entry = null;
-          peak = null;
-        }
-        stopPending = null;
-      }
-    }
-    if (reentryPending !== null) {
-      const f = fillOf(batch, reentryPending);
-      if (f !== null) {
-        if (f.status === 'filled') {
-          entry = BigInt(f.price);
-          peak = entry;
-          exitPrice = null;
-        }
-        reentryPending = null;
+        if (f.status === 'filled') holding = batch.account.positions.length > 0;
+        orbPending = null;
       }
     }
 
-    const close = state.close(SYMBOL);
-    if (close === null) return [];
+    const bar = state.latest.get(SYMBOL);
+    if (bar === undefined) return [];
+    const close = BigInt(bar.c);
+    const seq = state.seq - startSeq;
 
-    if (!coreDone && corePending === null) {
-      if (state.cash < MIN_NOTIONAL) return [];
-      corePending = `k${coreId++}`;
-      return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: state.cash, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: corePending } satisfies BuyInput];
+    // Build the opening range from the window's first RANGE_BARS bars.
+    if (seq < RANGE_BARS) {
+      const hi = BigInt(bar.h);
+      const lo = BigInt(bar.l);
+      rangeHi = rangeHi === null || hi > rangeHi ? hi : rangeHi;
+      rangeLo = rangeLo === null || lo < rangeLo ? lo : rangeLo;
+      rangeCount++;
     }
 
-    // The churn pays the guardrail first, at the $100 floor; one order in flight.
-    if (coreDone && churnPending === null && raceFills < TARGET_TRADES) {
-      const id = `c${churnOrder}`;
-      if (churnOrder % 2 === 0) {
-        const qty = sellQtyFor(state, CHURN_SELL);
-        if (qty > 0n && positionQty(state) >= qty) {
-          churnOrder++;
-          churnPending = id;
+    // Pay the guardrail first: buy $100, sell the lot, ten times, one order in flight.
+    if (churnStep < 2 * CHURN_CYCLES && churnPending === null && orbPending === null) {
+      const id = `c${orderSeq++}`;
+      const qty = positionQty(state);
+      if (churnStep % 2 === 0) {
+        if (state.cash >= CHURN_NOTIONAL) {
+          churnStep++;
+          churnPending = { id, side: 'buy' };
+          return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: CHURN_NOTIONAL, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id } satisfies BuyInput];
+        }
+      } else if (qty > 0n) {
+        churnStep++;
+        churnPending = { id, side: 'sell' };
+        return [{ side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id } satisfies SellInput];
+      }
+    }
+
+    // Once the range is set and the guardrail paid, trade its breakout or breakdown.
+    if (rangeCount >= RANGE_BARS && rangeHi !== null && rangeLo !== null && churnStep >= 2 * CHURN_CYCLES && churnPending === null && orbPending === null) {
+      if (!holding && close * BPS > rangeHi * (BPS + BREAKOUT_BPS) && state.cash >= MIN_NOTIONAL) {
+        const id = `o${orderSeq++}`;
+        orbPending = id;
+        return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: state.cash, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id } satisfies BuyInput];
+      }
+      if (holding && close < rangeLo) {
+        const qty = positionQty(state);
+        if (qty > 0n) {
+          const id = `o${orderSeq++}`;
+          orbPending = id;
           return [{ side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id } satisfies SellInput];
-        }
-      } else if (state.cash >= CHURN_BUY) {
-        churnOrder++;
-        churnPending = id;
-        return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: CHURN_BUY, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id } satisfies BuyInput];
-      }
-    }
-
-    // The profit-locked trailing stop, once the guardrail is paid.
-    if (raceFills >= TARGET_TRADES && churnPending === null && stopPending === null && reentryPending === null) {
-      if (entry !== null && peak !== null) {
-        if (close > peak) peak = close;
-        const armed = peak * BPS >= entry * (BPS + PROFIT_ARM_BPS);
-        const trailed = close * BPS <= peak * (BPS - TRAIL_BPS);
-        if (armed && trailed) {
-          const qty = positionQty(state);
-          if (qty > 0n) {
-            const id = `x${orderSeq++}`;
-            stopPending = id;
-            return [{ side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id } satisfies SellInput];
-          }
-        }
-      } else if (exitPrice !== null && entry === null) {
-        if (close * BPS >= exitPrice * (BPS + REENTRY_BPS)) {
-          if (state.cash < MIN_NOTIONAL) return [];
-          const id = `e${orderSeq++}`;
-          reentryPending = id;
-          return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: state.cash, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id } satisfies BuyInput];
         }
       }
     }
