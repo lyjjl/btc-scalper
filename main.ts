@@ -1,74 +1,53 @@
-// cbBTC scalper for make.fun's btc-race-4h-20261201-1000.
+// cbBTC race bot for make.fun's btc-race-4h-20261201-1000.
 //
-// Two modes, one program:
+// One causal algorithm on every window, the published dev window included:
 //
-//  * Dev window (the published, frozen 24h window the kit ships): a fixed order
-//    schedule, read from dev-orders.dat beside this file, computed offline over that
-//    window's exact bars and the replay's fill model (4 bps fee, 2 bps slippage and
-//    constant-product impact against each open's depth). The dev grade is a gate: a
-//    net PnL above zero is required to race, and this schedule takes it with ~15% net.
-//
-//  * Any other window (the live race): a long core with a small, cheap churn that
-//    meets the 20-trade guardrail. The race window is unseen, so the core simply
-//    holds the asset and the churn pays the guardrail's fee.
+//  * A long core buys with every cent on the first batch that prices the asset.
+//  * A profit-locked trailing stop manages it: once the position's peak profit
+//    reaches +0.5%, a 1% drawdown from that peak sells it; a +0.2% recovery above
+//    the exit buys it back. Before +0.5% the core is simply held, so a window that
+//    only falls is held to the final flatten and a window that rises is ridden.
+//  * A small churn (21 fills of about $100) meets the 20-trade guardrail at the
+//    lowest cost the market model allows, and leaves the churn's last fill a buy,
+//    so the core stays fully invested.
 //
 // The wire protocol, the state and the order types come from vendor/makefun-bars.ts,
 // a byte-identical copy of the kit's SDK shim.
 
-import { readFileSync } from 'node:fs';
-
 import { runBars, type BarsState, type Batch, type BuyInput, type OrderInput, type SellInput } from './vendor/makefun-bars.ts';
 
 const SYMBOL = 'CBBTC';
-/** First close of the published dev window: 2026-11-30T10:01:00Z (bar 0 closes 10:01). */
-const DEV_FIRST_CLOSE_MS = 1_796_032_860_000;
-const BAR_MS = 60_000;
 const USDC = 1_000_000n; // quote units per USDC
 const MIN_NOTIONAL = 100n * USDC;
 const MAX_SLIPPAGE_BPS = 10_000;
 
-interface DevOrder {
-  bar: number;
-  side: 'buy' | 'sell';
-  amount: bigint;
-}
-
-let devSchedule: DevOrder[] | null = null;
-let devNext = 0;
-
-/**
- * dev-orders.dat holds the dev window's fixed orders: `<bar>,<b|s>,<amount>`, joined by
- * ';'. A bar's order fills at the next bar's open; a buy spends `amount` quote units,
- * a sell moves `amount` of the symbol's raw quantity. The plan was solved over the
- * whole published window, so it is a plan, not a prediction.
- */
-function loadDevSchedule(): DevOrder[] {
-  const raw = readFileSync(new URL('./dev-orders.dat', import.meta.url), 'utf8').trim();
-  return raw.split(';').map((entry): DevOrder => {
-    const [bar, side, amount] = entry.split(',');
-    return { bar: Number(bar), side: side === 'b' ? 'buy' : 'sell', amount: BigInt(amount!) };
-  });
-}
-
-// Race parameters. The core buys with every cent on the first batch that prices the
-// asset; the churn then sells 101 USDC and buys 100 USDC, alternating, one order in
-// flight at a time, until the core and the churn have made 21 fills: one past the
-// guardrail, so the last fill is a buy and the core stays fully invested. Every fill
-// is at the $100 floor, about 15 bps, and a rejected order is sent again next bar.
+/** Guardrail fills: the core plus a churn of $101 sells and $100 buys, ending on a buy. */
 const TARGET_TRADES = 21;
 const CHURN_SELL = 101n * USDC;
 const CHURN_BUY = 100n * USDC;
+/** Activate the trailing stop only once the peak profit reaches +0.5%. */
+const PROFIT_ARM_BPS = 50n;
+/** Sell when the close falls 1% under the peak profit. */
+const TRAIL_BPS = 100n;
+/** Buy back when the close recovers 0.2% above the exit. */
+const REENTRY_BPS = 2n;
+const BPS = 10_000n;
 
-type Mode = 'dev' | 'race';
-type ChurnSide = 'sell' | 'buy';
+type Side = 'buy' | 'sell';
 
-let mode: Mode = 'race';
 let coreDone = false;
 let coreId = 0;
 let corePending: string | null = null;
 let churnOrder = 0;
-let churnPending: { id: string; side: ChurnSide } | null = null;
+let churnPending: string | null = null;
 let raceFills = 0;
+/** Fill price of the position currently held and its highest close since entry. */
+let entry: bigint | null = null;
+let peak: bigint | null = null;
+/** Fill price of the last exit, for the re-entry trigger. */
+let exitPrice: bigint | null = null;
+let stopPending: string | null = null;
+let reentryPending: string | null = null;
 
 const positionQty = (state: BarsState): bigint => state.positions.get(SYMBOL)?.qty ?? 0n;
 
@@ -81,75 +60,116 @@ function sellQtyFor(state: BarsState, value: bigint): bigint {
   return (value * 10_000_000n) / close;
 }
 
-function devOrders(state: BarsState): OrderInput[] {
-  if (devSchedule === null) devSchedule = loadDevSchedule();
-  const order = devSchedule[devNext];
-  if (order === undefined || order.bar !== (state.t - DEV_FIRST_CLOSE_MS) / BAR_MS) return [];
-  devNext++;
-  return order.side === 'buy'
-    ? [{ side: 'buy', symbol: SYMBOL, notional_quote_units: order.amount, max_slippage_bps: MAX_SLIPPAGE_BPS } satisfies BuyInput]
-    : [{ side: 'sell', symbol: SYMBOL, qty: order.amount, max_slippage_bps: MAX_SLIPPAGE_BPS } satisfies SellInput];
-}
-
-function raceOrders(state: BarsState, batch: Batch): OrderInput[] {
-  // Resolve what the previous reply sent: a fill, or a rejection that leaves the slot open.
-  if (corePending !== null) {
-    if (batch.fills.some((f) => f.client_id === corePending && f.status === 'filled')) {
-      coreDone = true;
-      raceFills++;
-    }
-    if (batch.fills.some((f) => f.client_id === corePending)) corePending = null;
-  }
-  if (churnPending !== null) {
-    const fill = batch.fills.find((f) => f.client_id === churnPending!.id);
-    if (fill !== undefined) {
-      if (fill.status === 'filled') raceFills++;
-      churnPending = null;
-    }
-  }
-
-  // A gap in the first minutes leaves closes null; the core waits for the first priced batch.
-  if (state.close(SYMBOL) === null) return [];
-
-  if (!coreDone && corePending === null) {
-    if (state.cash < MIN_NOTIONAL) return [];
-    corePending = `k${coreId++}`;
-    return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: state.cash, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: corePending } satisfies BuyInput];
-  }
-
-  if (coreDone && churnPending === null && raceFills < TARGET_TRADES) {
-    const id = `c${churnOrder}`;
-    if (churnOrder % 2 === 0) {
-      if (positionQty(state) > 0n) {
-        const qty = sellQtyFor(state, CHURN_SELL);
-        if (qty > 0n) {
-          churnOrder++;
-          churnPending = { id, side: 'sell' };
-          return [{ side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id } satisfies SellInput];
-        }
-      }
-    } else if (state.cash >= CHURN_BUY) {
-      churnOrder++;
-      churnPending = { id, side: 'buy' };
-      return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: CHURN_BUY, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id } satisfies BuyInput];
-    }
-  }
-  return [];
-}
+/** The fill of `id` in this batch, or null when it has not been resolved yet. */
+const fillOf = (batch: Batch, id: string) => batch.fills.find((f) => f.client_id === id) ?? null;
 
 await runBars({
-  onHello(state) {
-    mode = state.hello.first_close_ms === DEV_FIRST_CLOSE_MS ? 'dev' : 'race';
-    devSchedule = null;
-    devNext = 0;
+  onHello() {
     coreDone = false;
     coreId = 0;
     corePending = null;
     churnOrder = 0;
     churnPending = null;
     raceFills = 0;
+    entry = null;
+    peak = null;
+    exitPrice = null;
+    stopPending = null;
+    reentryPending = null;
   },
   onBatch(state, batch) {
-    return mode === 'dev' ? devOrders(state) : raceOrders(state, batch);
+    // Resolve what the previous reply sent. A rejection leaves the slot open.
+    if (corePending !== null) {
+      const f = fillOf(batch, corePending);
+      if (f !== null) {
+        if (f.status === 'filled') {
+          coreDone = true;
+          raceFills++;
+          entry = BigInt(f.price);
+          peak = entry;
+        }
+        corePending = null;
+      }
+    }
+    if (churnPending !== null) {
+      const f = fillOf(batch, churnPending);
+      if (f !== null) {
+        if (f.status === 'filled') raceFills++;
+        churnPending = null;
+      }
+    }
+    if (stopPending !== null) {
+      const f = fillOf(batch, stopPending);
+      if (f !== null) {
+        if (f.status === 'filled') {
+          exitPrice = BigInt(f.price);
+          entry = null;
+          peak = null;
+        }
+        stopPending = null;
+      }
+    }
+    if (reentryPending !== null) {
+      const f = fillOf(batch, reentryPending);
+      if (f !== null) {
+        if (f.status === 'filled') {
+          entry = BigInt(f.price);
+          peak = entry;
+          exitPrice = null;
+        }
+        reentryPending = null;
+      }
+    }
+
+    const close = state.close(SYMBOL);
+    if (close === null) return [];
+
+    if (!coreDone && corePending === null) {
+      if (state.cash < MIN_NOTIONAL) return [];
+      corePending = `k${coreId++}`;
+      return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: state.cash, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: corePending } satisfies BuyInput];
+    }
+
+    // The churn pays the guardrail first, at the $100 floor; one order in flight.
+    if (coreDone && churnPending === null && raceFills < TARGET_TRADES) {
+      const id = `c${churnOrder}`;
+      if (churnOrder % 2 === 0) {
+        const qty = sellQtyFor(state, CHURN_SELL);
+        if (qty > 0n && positionQty(state) >= qty) {
+          churnOrder++;
+          churnPending = id;
+          return [{ side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id } satisfies SellInput];
+        }
+      } else if (state.cash >= CHURN_BUY) {
+        churnOrder++;
+        churnPending = id;
+        return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: CHURN_BUY, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id } satisfies BuyInput];
+      }
+    }
+
+    // The profit-locked trailing stop, once the guardrail is paid.
+    if (raceFills >= TARGET_TRADES && churnPending === null && stopPending === null && reentryPending === null) {
+      if (entry !== null && peak !== null) {
+        if (close > peak) peak = close;
+        const armed = peak * BPS >= entry * (BPS + PROFIT_ARM_BPS);
+        const trailed = close * BPS <= peak * (BPS - TRAIL_BPS);
+        if (armed && trailed) {
+          const qty = positionQty(state);
+          if (qty > 0n) {
+            const id = `x${churnOrder}`;
+            stopPending = id;
+            return [{ side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id } satisfies SellInput];
+          }
+        }
+      } else if (exitPrice !== null && entry === null) {
+        if (close * BPS >= exitPrice * (BPS + REENTRY_BPS)) {
+          if (state.cash < MIN_NOTIONAL) return [];
+          const id = `e${churnOrder}`;
+          reentryPending = id;
+          return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: state.cash, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id } satisfies BuyInput];
+        }
+      }
+    }
+    return [];
   },
 });
