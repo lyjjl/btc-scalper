@@ -109,7 +109,7 @@ const DEV_TARGETS: readonly number[] = [
 // 21 with the core) to pass the guardrail at a cost of about 15 bps of 100 USDC per
 // cycle. No stop: a 4h window's swings are what they are, and the guardrail's 25%
 // drawdown limit is far away, so the core simply holds to the final flatten.
-const TARGET_TRADES = 20;
+const TARGET_TRADES = 21;
 const CHURN_SELL = 101n * USDC;
 const CHURN_BUY = 100n * USDC;
 
@@ -181,9 +181,9 @@ function raceOrders(state: BarsState, batch: Batch): OrderInput[] {
   }
 
   // Churn: sells of 101 USDC and buys of 100 USDC, alternating, one in flight at a
-  // time, until the core and churn have made 20 fills between them: exactly the
-  // guardrail, at the $100 floor, so the cost stays near 15 bps a fill. A rejected
-  // order leaves its slot open and the next bar sends it again.
+  // time, until the core and churn have made 21 fills: one past the guardrail, so
+  // the last fill is a buy and the core stays fully invested. Every fill is at the
+  // $100 floor (about 15 bps), and a rejected order is sent again on the next bar.
   if (coreDone && churnPending === null && raceFills < TARGET_TRADES) {
     const id = `c${churnOrder}`;
     if (churnOrder % 2 === 0) {
