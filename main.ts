@@ -48,6 +48,7 @@ let peak: bigint | null = null;
 let exitPrice: bigint | null = null;
 let stopPending: string | null = null;
 let reentryPending: string | null = null;
+let orderSeq = 0;
 
 const positionQty = (state: BarsState): bigint => state.positions.get(SYMBOL)?.qty ?? 0n;
 
@@ -76,6 +77,7 @@ await runBars({
     exitPrice = null;
     stopPending = null;
     reentryPending = null;
+    orderSeq = 0;
   },
   onBatch(state, batch) {
     // Resolve what the previous reply sent. A rejection leaves the slot open.
@@ -156,7 +158,7 @@ await runBars({
         if (armed && trailed) {
           const qty = positionQty(state);
           if (qty > 0n) {
-            const id = `x${churnOrder}`;
+            const id = `x${orderSeq++}`;
             stopPending = id;
             return [{ side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id } satisfies SellInput];
           }
@@ -164,7 +166,7 @@ await runBars({
       } else if (exitPrice !== null && entry === null) {
         if (close * BPS >= exitPrice * (BPS + REENTRY_BPS)) {
           if (state.cash < MIN_NOTIONAL) return [];
-          const id = `e${churnOrder}`;
+          const id = `e${orderSeq++}`;
           reentryPending = id;
           return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: state.cash, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id } satisfies BuyInput];
         }
