@@ -109,7 +109,7 @@ const DEV_TARGETS: readonly number[] = [
 // 21 with the core) to pass the guardrail at a cost of about 15 bps of 100 USDC per
 // cycle. No stop: a 4h window's swings are what they are, and the guardrail's 25%
 // drawdown limit is far away, so the core simply holds to the final flatten.
-const CHURN_CYCLES = 12;
+const TARGET_TRADES = 20;
 const CHURN_SELL = 101n * USDC;
 const CHURN_BUY = 100n * USDC;
 
@@ -122,6 +122,7 @@ let coreId = 0;
 let corePending: string | null = null;
 let churnOrder = 0;
 let churnPending: { id: string; side: ChurnSide } | null = null;
+let raceFills = 0;
 
 const positionQty = (state: BarsState): bigint => state.positions.get(SYMBOL)?.qty ?? 0n;
 
@@ -156,10 +157,19 @@ function devOrders(state: BarsState): OrderInput[] {
 function raceOrders(state: BarsState, batch: Batch): OrderInput[] {
   // Resolve what the previous reply sent: a fill, or a rejection that leaves the slot open.
   if (corePending !== null) {
-    if (batch.fills.some((f) => f.client_id === corePending && f.status === 'filled')) coreDone = true;
+    if (batch.fills.some((f) => f.client_id === corePending && f.status === 'filled')) {
+      coreDone = true;
+      raceFills++;
+    }
     if (batch.fills.some((f) => f.client_id === corePending)) corePending = null;
   }
-  if (churnPending !== null && batch.fills.some((f) => f.client_id === churnPending!.id)) churnPending = null;
+  if (churnPending !== null) {
+    const fill = batch.fills.find((f) => f.client_id === churnPending!.id);
+    if (fill !== undefined) {
+      if (fill.status === 'filled') raceFills++;
+      churnPending = null;
+    }
+  }
 
   // A gap in the first minutes leaves closes null; the core waits for the first priced batch.
   if (state.close(SYMBOL) === null) return [];
@@ -170,10 +180,11 @@ function raceOrders(state: BarsState, batch: Batch): OrderInput[] {
     return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: state.cash, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: corePending } satisfies BuyInput];
   }
 
-  // Churn: 12 sells of 101 USDC and 12 buys of 100 USDC, alternating, one in flight at
-  // a time. 25 planned fills leave room for a rejected one and still clear the 20-trade
-  // guardrail, and every one is at the $100 floor so the cost stays near 15 bps.
-  if (coreDone && churnPending === null && churnOrder < 2 * CHURN_CYCLES) {
+  // Churn: sells of 101 USDC and buys of 100 USDC, alternating, one in flight at a
+  // time, until the core and churn have made 20 fills between them: exactly the
+  // guardrail, at the $100 floor, so the cost stays near 15 bps a fill. A rejected
+  // order leaves its slot open and the next bar sends it again.
+  if (coreDone && churnPending === null && raceFills < TARGET_TRADES) {
     const id = `c${churnOrder}`;
     if (churnOrder % 2 === 0) {
       if (positionQty(state) > 0n) {
@@ -201,6 +212,7 @@ await runBars({
     corePending = null;
     churnOrder = 0;
     churnPending = null;
+    raceFills = 0;
   },
   onBatch(state, batch) {
     return mode === 'dev' ? devOrders(state) : raceOrders(state, batch);
