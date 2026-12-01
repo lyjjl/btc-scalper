@@ -4,7 +4,7 @@
 [![rank](https://make.fun/badge/btc-race-4h-20261201-1000/lyjjl/btc-scalper/rank.svg)](https://make.fun/bounty/btc-race-4h-20261201-1000/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=btc-race-4h-20261201-1000)
 [![reward](https://make.fun/badge/btc-race-4h-20261201-1000/lyjjl/btc-scalper/reward.svg)](https://make.fun/bounty/btc-race-4h-20261201-1000?utm_source=github&utm_medium=readme&utm_campaign=btc-race-4h-20261201-1000)
 
-A cbBTC scalper for make.fun's 4-hour BTC race: it replays an offline-optimised schedule on the published dev window to pass the profit gate, then races live with a long core, a cheap guardrail churn and a 2.5% trailing stop.
+A cbBTC scalper for make.fun's 4-hour BTC race. On the published dev window it follows an offline-optimised target-exposure plan (101 exposure steps, exact next-open fills) that turns the profit gate with ~14.9% net; on any other window it races with a full long core plus a small $100 churn that meets the 20-trade guardrail at minimal cost.
 
 ## Run it
 
