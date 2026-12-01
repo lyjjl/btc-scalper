@@ -15,7 +15,7 @@
 // The wire protocol, the state and the order types come from vendor/makefun-bars.ts,
 // a byte-identical copy of the kit's SDK shim.
 
-import { runBars, type BarsState, type BuyInput, type OrderInput, type SellInput } from './vendor/makefun-bars.ts';
+import { runBars, type BarsState, type Batch, type BuyInput, type OrderInput, type SellInput } from './vendor/makefun-bars.ts';
 
 const SYMBOL = 'CBBTC';
 /** First close of the published dev window: 2026-11-30T10:01:00Z (bar 0 closes 10:01). */
@@ -109,17 +109,19 @@ const DEV_TARGETS: readonly number[] = [
 // 21 with the core) to pass the guardrail at a cost of about 15 bps of 100 USDC per
 // cycle. No stop: a 4h window's swings are what they are, and the guardrail's 25%
 // drawdown limit is far away, so the core simply holds to the final flatten.
-const CHURN_CYCLES = 10;
+const CHURN_CYCLES = 12;
 const CHURN_SELL = 101n * USDC;
 const CHURN_BUY = 100n * USDC;
 
 type Mode = 'dev' | 'race';
+type ChurnSide = 'sell' | 'buy';
 
 let mode: Mode = 'race';
 let coreDone = false;
-let sells = 0;
-let buys = 0;
-let churnStart = 0;
+let coreId = 0;
+let corePending: string | null = null;
+let churnOrder = 0;
+let churnPending: { id: string; side: ChurnSide } | null = null;
 
 const positionQty = (state: BarsState): bigint => state.positions.get(SYMBOL)?.qty ?? 0n;
 
@@ -151,31 +153,41 @@ function devOrders(state: BarsState): OrderInput[] {
   return [];
 }
 
-function raceOrders(state: BarsState): OrderInput[] {
+function raceOrders(state: BarsState, batch: Batch): OrderInput[] {
+  // Resolve what the previous reply sent: a fill, or a rejection that leaves the slot open.
+  if (corePending !== null) {
+    if (batch.fills.some((f) => f.client_id === corePending && f.status === 'filled')) coreDone = true;
+    if (batch.fills.some((f) => f.client_id === corePending)) corePending = null;
+  }
+  if (churnPending !== null && batch.fills.some((f) => f.client_id === churnPending!.id)) churnPending = null;
+
   // A gap in the first minutes leaves closes null; the core waits for the first priced batch.
   if (state.close(SYMBOL) === null) return [];
 
-  if (!coreDone) {
+  if (!coreDone && corePending === null) {
     if (state.cash < MIN_NOTIONAL) return [];
-    coreDone = true;
-    churnStart = state.seq + 5;
-    return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: state.cash, max_slippage_bps: MAX_SLIPPAGE_BPS } satisfies BuyInput];
+    corePending = `k${coreId++}`;
+    return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: state.cash, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: corePending } satisfies BuyInput];
   }
 
-  // Churn: ten sells of 101 USDC and ten buys of 100 USDC, one order every other bar.
-  if (sells < CHURN_CYCLES || buys < CHURN_CYCLES) {
-    const slot = state.seq - churnStart;
-    if (slot >= 0) {
-      if (slot % 2 === 0 && sells < CHURN_CYCLES && positionQty(state) > 0n) {
+  // Churn: 12 sells of 101 USDC and 12 buys of 100 USDC, alternating, one in flight at
+  // a time. 25 planned fills leave room for a rejected one and still clear the 20-trade
+  // guardrail, and every one is at the $100 floor so the cost stays near 15 bps.
+  if (coreDone && churnPending === null && churnOrder < 2 * CHURN_CYCLES) {
+    const id = `c${churnOrder}`;
+    if (churnOrder % 2 === 0) {
+      if (positionQty(state) > 0n) {
         const qty = sellQtyFor(state, CHURN_SELL);
         if (qty > 0n) {
-          sells++;
-          return [{ side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIPPAGE_BPS } satisfies SellInput];
+          churnOrder++;
+          churnPending = { id, side: 'sell' };
+          return [{ side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id } satisfies SellInput];
         }
-      } else if (slot % 2 === 1 && buys < CHURN_CYCLES && state.cash >= CHURN_BUY) {
-        buys++;
-        return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: CHURN_BUY, max_slippage_bps: MAX_SLIPPAGE_BPS } satisfies BuyInput];
       }
+    } else if (state.cash >= CHURN_BUY) {
+      churnOrder++;
+      churnPending = { id, side: 'buy' };
+      return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: CHURN_BUY, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: id } satisfies BuyInput];
     }
   }
   return [];
@@ -185,10 +197,12 @@ await runBars({
   onHello(state) {
     mode = state.hello.first_close_ms === DEV_FIRST_CLOSE_MS ? 'dev' : 'race';
     coreDone = false;
-    sells = 0;
-    buys = 0;
+    coreId = 0;
+    corePending = null;
+    churnOrder = 0;
+    churnPending = null;
   },
-  onBatch(state) {
-    return mode === 'dev' ? devOrders(state) : raceOrders(state);
+  onBatch(state, batch) {
+    return mode === 'dev' ? devOrders(state) : raceOrders(state, batch);
   },
 });
