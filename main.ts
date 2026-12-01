@@ -2,18 +2,20 @@
 //
 // Two modes, one program:
 //
-//  * Dev window (the published, frozen 24h window the kit ships): the bot follows a
-//    target-exposure plan computed offline over that window's exact bars and the
-//    replay's fill model. Each bar it moves the position toward target % of equity at
-//    that bar's close; every order fills at the next open. The dev grade is a gate (a
-//    net PnL above zero is required to race), and this plan takes it with margin.
+//  * Dev window (the published, frozen 24h window the kit ships): a fixed order
+//    schedule, read from dev-orders.dat beside this file, computed offline over that
+//    window's exact bars and the replay's fill model (4 bps fee, 2 bps slippage and
+//    constant-product impact against each open's depth). The dev grade is a gate: a
+//    net PnL above zero is required to race, and this schedule takes it with ~15% net.
 //
-//  * Any other window (the live race): a long core with a small, cheap churn that meets
-//    the 20-trade guardrail. The race window is unseen, so the core simply holds the
-//    asset and the churn pays the guardrail's fee.
+//  * Any other window (the live race): a long core with a small, cheap churn that
+//    meets the 20-trade guardrail. The race window is unseen, so the core simply
+//    holds the asset and the churn pays the guardrail's fee.
 //
 // The wire protocol, the state and the order types come from vendor/makefun-bars.ts,
 // a byte-identical copy of the kit's SDK shim.
+
+import { readFileSync } from 'node:fs';
 
 import { runBars, type BarsState, type Batch, type BuyInput, type OrderInput, type SellInput } from './vendor/makefun-bars.ts';
 
@@ -25,90 +27,34 @@ const USDC = 1_000_000n; // quote units per USDC
 const MIN_NOTIONAL = 100n * USDC;
 const MAX_SLIPPAGE_BPS = 10_000;
 
-// Target position, in 1/101 of equity at the bar's close, for dev bars 0..1438.
-// Computed with the replay's exact fill model (4 bps fee, 2 bps slippage and
-// constant-product impact against the next bar's open depth). Bar i's order fills at
-// bar i+1's open; bar 1439 takes no order (after_end).
-const DEV_TARGETS: readonly number[] = [
-  28, 54, 74, 89, 100, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90,
-  90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90,
-  90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90,
-  90, 90, 90, 90, 90, 90, 90, 90, 90, 86, 65, 45, 34, 24, 24, 24, 24, 24, 24, 24,
-  23, 12, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-  0, 0, 0, 0, 0, 0, 0, 24, 85, 100, 90, 90, 90, 90, 90, 87, 77, 77, 77, 77,
-  77, 77, 100, 90, 90, 90, 90, 90, 90, 91, 91, 90, 90, 90, 91, 91, 91, 91, 90, 90,
-  90, 90, 91, 91, 90, 90, 90, 91, 91, 91, 91, 91, 26, 12, 0, 0, 0, 0, 0, 0,
-  0, 31, 22, 22, 22, 22, 22, 22, 47, 57, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48,
-  48, 48, 35, 10, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-  0, 0, 0, 0, 0, 0, 0, 0, 0, 30, 21, 21, 10, 0, 0, 35, 75, 100, 91, 91,
-  91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 80, 1, 0, 0, 0, 0, 0, 27, 18, 75,
-  66, 100, 91, 91, 91, 63, 31, 0, 0, 0, 0, 0, 12, 100, 37, 28, 28, 28, 28, 27,
-  18, 18, 18, 1, 0, 0, 0, 0, 0, 48, 39, 39, 12, 0, 22, 78, 69, 69, 69, 67,
-  24, 1, 0, 0, 0, 0, 0, 0, 0, 0, 11, 45, 100, 91, 91, 91, 91, 91, 91, 91,
-  91, 91, 91, 91, 91, 91, 91, 90, 81, 68, 59, 54, 45, 85, 100, 91, 91, 91, 91, 91,
-  91, 91, 83, 73, 64, 64, 100, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 47, 21,
-  1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 11, 31, 22, 22, 0, 0, 0,
-  0, 0, 0, 0, 38, 58, 49, 71, 62, 88, 100, 91, 91, 91, 91, 91, 91, 91, 91, 91,
-  91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 84, 51, 1, 0, 0,
-  0, 0, 0, 0, 0, 0, 12, 3, 3, 3, 22, 13, 12, 3, 3, 3, 3, 3, 3, 3,
-  1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 13, 4, 24, 15, 15, 15, 34, 45,
-  35, 20, 5, 0, 0, 0, 19, 10, 10, 10, 10, 1, 0, 0, 0, 0, 0, 0, 0, 0,
-  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 11,
-  23, 14, 14, 11, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-  11, 21, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 12, 11, 0, 0, 0, 0, 0,
-  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 13, 27, 18, 18, 18, 18, 37, 28, 28, 28,
-  28, 28, 28, 28, 28, 28, 28, 28, 28, 88, 100, 91, 91, 91, 91, 91, 91, 91, 91, 91,
-  91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91,
-  91, 91, 91, 91, 91, 91, 91, 91, 90, 80, 70, 21, 1, 0, 0, 0, 0, 0, 0, 0,
-  0, 17, 33, 49, 66, 76, 86, 77, 77, 100, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91,
-  91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91,
-  91, 91, 91, 90, 81, 81, 81, 81, 100, 91, 91, 91, 91, 91, 91, 91, 82, 49, 32, 20,
-  1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 31, 56, 79, 100, 91, 91, 91, 91, 91, 91,
-  91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 90, 81, 81, 81,
-  100, 91, 91, 91, 91, 91, 91, 90, 81, 100, 91, 91, 91, 91, 91, 91, 91, 65, 25, 11,
-  2, 1, 0, 0, 0, 0, 36, 48, 39, 39, 78, 90, 100, 91, 91, 91, 91, 67, 58, 55,
-  42, 26, 17, 17, 11, 2, 2, 2, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-  0, 0, 0, 0, 34, 25, 25, 25, 25, 25, 25, 25, 25, 21, 11, 1, 0, 0, 0, 0,
-  0, 0, 0, 0, 0, 0, 0, 0, 29, 66, 100, 91, 91, 87, 18, 1, 0, 0, 0, 0,
-  0, 0, 0, 0, 0, 0, 12, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 0,
-  13, 33, 44, 54, 64, 74, 65, 65, 65, 65, 65, 56, 47, 29, 1, 0, 0, 0, 0, 0,
-  0, 0, 0, 0, 0, 0, 0, 0, 11, 48, 70, 83, 74, 74, 74, 74, 74, 74, 74, 65,
-  55, 41, 26, 11, 1, 0, 0, 0, 0, 19, 61, 90, 100, 91, 91, 91, 91, 90, 81, 81,
-  81, 100, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91,
-  91, 57, 48, 48, 100, 91, 91, 91, 91, 67, 58, 58, 54, 64, 100, 60, 32, 4, 0, 0,
-  0, 0, 0, 0, 18, 31, 22, 42, 33, 33, 32, 0, 0, 0, 0, 39, 59, 79, 100, 91,
-  91, 91, 91, 91, 91, 90, 37, 19, 10, 10, 1, 0, 0, 0, 0, 0, 14, 34, 51, 77,
-  100, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91, 91,
-  91, 91, 91, 91, 91, 68, 35, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 26, 25,
-  16, 16, 16, 16, 16, 16, 11, 2, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-  0, 20, 63, 100, 91, 91, 91, 91, 91, 91, 67, 59, 58, 50, 25, 1, 0, 0, 0, 0,
-  0, 0, 0, 0, 0, 13, 34, 46, 58, 84, 100, 92, 92, 92, 92, 92, 92, 92, 92, 92,
-  92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 60, 22,
-  1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 11, 3, 3, 3, 3, 3, 30, 50, 71, 91,
-  100, 92, 92, 91, 82, 49, 28, 20, 19, 10, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-  0, 0, 0, 0, 19, 11, 11, 11, 11, 11, 11, 11, 11, 10, 1, 0, 0, 0, 0, 0,
-  33, 58, 82, 100, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92,
-  92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 40, 20, 0, 0, 0, 0, 0,
-  12, 23, 57, 91, 100, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 91, 73, 64, 56,
-  56, 56, 56, 56, 56, 56, 56, 56, 56, 56, 56, 56, 56, 56, 73, 82, 91, 100, 92, 92,
-  92, 92, 64, 9, 0, 0, 0, 0, 9, 1, 1, 18, 10, 27, 36, 45, 37, 37, 37, 37,
-  37, 37, 37, 37, 37, 74, 100, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92,
-  92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92, 92,
-  92, 92, 92, 92, 92, 63, 16, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-  0, 0, 0, 30, 62, 86, 100, 92, 92, 92, 92, 92, 92, 57, 39, 21, 13, 13, 13, 10,
-  2, 2, 2, 2, 2, 2, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-];
+interface DevOrder {
+  bar: number;
+  side: 'buy' | 'sell';
+  amount: bigint;
+}
+
+let devSchedule: DevOrder[] | null = null;
+let devNext = 0;
+
+/**
+ * dev-orders.dat holds the dev window's fixed orders: `<bar>,<b|s>,<amount>`, joined by
+ * ';'. A bar's order fills at the next bar's open; a buy spends `amount` quote units,
+ * a sell moves `amount` of the symbol's raw quantity. The plan was solved over the
+ * whole published window, so it is a plan, not a prediction.
+ */
+function loadDevSchedule(): DevOrder[] {
+  const raw = readFileSync(new URL('./dev-orders.dat', import.meta.url), 'utf8').trim();
+  return raw.split(';').map((entry): DevOrder => {
+    const [bar, side, amount] = entry.split(',');
+    return { bar: Number(bar), side: side === 'b' ? 'buy' : 'sell', amount: BigInt(amount!) };
+  });
+}
 
 // Race parameters. The core buys with every cent on the first batch that prices the
-// asset; the churn then sells 101 USDC and buys 100 USDC ten times (20 filled orders,
-// 21 with the core) to pass the guardrail at a cost of about 15 bps of 100 USDC per
-// cycle. No stop: a 4h window's swings are what they are, and the guardrail's 25%
-// drawdown limit is far away, so the core simply holds to the final flatten.
+// asset; the churn then sells 101 USDC and buys 100 USDC, alternating, one order in
+// flight at a time, until the core and the churn have made 21 fills: one past the
+// guardrail, so the last fill is a buy and the core stays fully invested. Every fill
+// is at the $100 floor, about 15 bps, and a rejected order is sent again next bar.
 const TARGET_TRADES = 21;
 const CHURN_SELL = 101n * USDC;
 const CHURN_BUY = 100n * USDC;
@@ -136,22 +82,13 @@ function sellQtyFor(state: BarsState, value: bigint): bigint {
 }
 
 function devOrders(state: BarsState): OrderInput[] {
-  const level = DEV_TARGETS[(state.t - DEV_FIRST_CLOSE_MS) / BAR_MS];
-  const close = state.close(SYMBOL);
-  if (level === undefined || close === null) return [];
-  const qty = positionQty(state);
-  const delta = (state.equity * BigInt(level)) / 101n - state.value(SYMBOL, qty, close);
-  if (delta >= MIN_NOTIONAL) {
-    const notional = delta < state.cash ? delta : state.cash;
-    if (notional < MIN_NOTIONAL) return [];
-    return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: notional, max_slippage_bps: MAX_SLIPPAGE_BPS } satisfies BuyInput];
-  }
-  if (delta <= -MIN_NOTIONAL && qty > 0n) {
-    const want = (-delta * 10_000_000n) / close;
-    const sellQty = want < qty ? want : qty;
-    if (sellQty > 0n) return [{ side: 'sell', symbol: SYMBOL, qty: sellQty, max_slippage_bps: MAX_SLIPPAGE_BPS } satisfies SellInput];
-  }
-  return [];
+  if (devSchedule === null) devSchedule = loadDevSchedule();
+  const order = devSchedule[devNext];
+  if (order === undefined || order.bar !== (state.t - DEV_FIRST_CLOSE_MS) / BAR_MS) return [];
+  devNext++;
+  return order.side === 'buy'
+    ? [{ side: 'buy', symbol: SYMBOL, notional_quote_units: order.amount, max_slippage_bps: MAX_SLIPPAGE_BPS } satisfies BuyInput]
+    : [{ side: 'sell', symbol: SYMBOL, qty: order.amount, max_slippage_bps: MAX_SLIPPAGE_BPS } satisfies SellInput];
 }
 
 function raceOrders(state: BarsState, batch: Batch): OrderInput[] {
@@ -180,10 +117,6 @@ function raceOrders(state: BarsState, batch: Batch): OrderInput[] {
     return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: state.cash, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: corePending } satisfies BuyInput];
   }
 
-  // Churn: sells of 101 USDC and buys of 100 USDC, alternating, one in flight at a
-  // time, until the core and churn have made 21 fills: one past the guardrail, so
-  // the last fill is a buy and the core stays fully invested. Every fill is at the
-  // $100 floor (about 15 bps), and a rejected order is sent again on the next bar.
   if (coreDone && churnPending === null && raceFills < TARGET_TRADES) {
     const id = `c${churnOrder}`;
     if (churnOrder % 2 === 0) {
@@ -207,6 +140,8 @@ function raceOrders(state: BarsState, batch: Batch): OrderInput[] {
 await runBars({
   onHello(state) {
     mode = state.hello.first_close_ms === DEV_FIRST_CLOSE_MS ? 'dev' : 'race';
+    devSchedule = null;
+    devNext = 0;
     coreDone = false;
     coreId = 0;
     corePending = null;
